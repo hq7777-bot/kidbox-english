@@ -1,0 +1,100 @@
+diff --git a/main/boards/espressif/esp-vocat/esp_vocat.cc b/main/boards/espressif/esp-vocat/esp_vocat.cc
+index c7556ff..b9f001d 100644
+--- a/main/boards/espressif/esp-vocat/esp_vocat.cc
++++ b/main/boards/espressif/esp-vocat/esp_vocat.cc
+@@ -1,5 +1,7 @@
+ #include "application.h"
+ #include "backlight.h"
++#include "power_save_timer.h"
++#include "settings.h"
+ #include "button.h"
+ #include "codecs/box_audio_codec.h"
+ #include "config.h"
+@@ -484,6 +486,7 @@ private:
+     Button boot_button_;
+     Display* display_ = nullptr;
+     PwmBacklight* backlight_ = nullptr;
++    PowerSaveTimer* power_save_timer_ = nullptr;   // 空闲息屏（30 秒）
+     esp_timer_handle_t touchpad_timer_;
+     esp_lcd_touch_handle_t tp;  // LCD touch handle
+     EspVideo* camera_ = nullptr;
+@@ -807,6 +810,7 @@ private:
+             if (touchpad->WaitForTouchEvent()) {
+                 auto& app = Application::GetInstance();
+                 auto& board = (EspVocat&)Board::GetInstance();
++                board.WakeScreen();      // 触摸即亮屏（息屏状态下也能点醒）
+ 
+                 ESP_LOGD(TAG, "Touch event, TP_PIN_NUM_INT: %d", gpio_get_level(TP_PIN_NUM_INT));
+                 if (!touchpad->UpdateTouchPoint())
+@@ -1157,6 +1161,48 @@ public:
+         }
+     }
+ 
++    // ---- 空闲息屏：30 秒无交互关背光，触摸/唤醒词/开始对话自动亮 ----
++    void InitializePowerSaveTimer() {
++        // 早期配网时 NVS 里写过 sleep_mode=false，会让 PowerSaveTimer 直接拒绝启动。
++        // 本板子现在自带息屏功能，这里强制纠正一次。
++        {
++            Settings wifi_settings("wifi", true);
++            if (!wifi_settings.GetBool("sleep_mode", true)) {
++                ESP_LOGW(TAG, "sleep_mode=false found in NVS, forcing true for screen-off");
++                wifi_settings.SetBool("sleep_mode", true);
++            }
++        }
++        power_save_timer_ = new PowerSaveTimer(-1, 30, -1);
++        power_save_timer_->OnEnterSleepMode([this]() {
++            if (display_ != nullptr) {
++                display_->SetPowerSaveMode(true);
++            }
++            if (backlight_ != nullptr) {
++                backlight_->SetBrightness(0);     // 全黑（该 LCD 背光非反相，0 = 真关）
++            }
++            ESP_LOGI(TAG, "Screen off (idle 30s)");
++        });
++        power_save_timer_->OnExitSleepMode([this]() {
++            if (backlight_ != nullptr) {
++                backlight_->RestoreBrightness();
++            }
++            if (display_ != nullptr) {
++                display_->SetPowerSaveMode(false);
++            }
++            ESP_LOGI(TAG, "Screen on (wake)");
++        });
++        power_save_timer_->SetEnabled(true);
++    }
++
++public:
++    // 任何交互（触摸/唤醒词）都调这个把屏幕点亮
++    void WakeScreen() {
++        if (power_save_timer_ != nullptr) {
++            power_save_timer_->WakeUp();
++        }
++    }
++
++public:
+     EspVocat() : boot_button_(BOOT_BUTTON_GPIO) {
+         const esp_timer_create_args_t emotion_timer_args = {
+             .callback = &EspVocat::emotion_reset_timer_callback,
+@@ -1175,6 +1221,7 @@ public:
+ 
+         InitializeSpi();
+         InitializeSt77916Display(pcb_version);
++        InitializePowerSaveTimer();          // 30 秒空闲息屏
+         InitializeButtons();
+ #if ESP_VOCAT_ENABLE_CAP_TOUCH_SENSOR
+         InitializeCapacitiveTouchPads();
+@@ -1195,6 +1242,14 @@ public:
+ 
+     virtual Display* GetDisplay() override { return display_; }
+ 
++    // Application 在"开始对话/唤醒/播放"时会置 PERFORMANCE —— 用来点亮屏幕
++    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
++        WifiBoard::SetPowerSaveLevel(level);
++        if (level == PowerSaveLevel::PERFORMANCE) {
++            WakeScreen();
++        }
++    }
++
+     Cst816s* GetTouchpad() { return cst816s_; }
+ 
+     virtual Backlight* GetBacklight() override { return backlight_; }
