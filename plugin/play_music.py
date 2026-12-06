@@ -209,6 +209,40 @@ def _parse_powerup(text):
     return level, unit, kind
 
 
+def _parse_oxford(text):
+    """解析牛津树点播说法 → (级别, 册号)；不是牛津树就返回 None。
+
+    "播放牛津树 3-5" / "牛津树3杠5" / "播放牛津树第三级第五本" / "play oxford 5-1"
+    """
+    s = (text or "").lower()
+    if not (("牛津" in s) or re.search(r"oxford|\bort\b|ortree", s)):
+        return None
+
+    s2 = s.replace("杠", "-").replace("之", "-").replace("点", "-").replace("－", "-")
+
+    # 英文/数字形态：3-5 / 3.5 / 3 5
+    m = re.search(r"(\d{1,2})\s*[-_.．]\s*(\d{1,2})", s2)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+
+    # 中文形态：第三级第五本 / 第3级第5本 / 3级5本
+    lv = bk = None
+    m = re.search(r"第?\s*([0-9一二三四五六七八九十]{1,3})\s*(?:级|阶|stage|level)", s2)
+    if m:
+        lv = _cn_to_int(m.group(1))
+    m2 = re.search(r"第?\s*([0-9一二三四五六七八九十]{1,3})\s*(?:本|册|book)", s2)
+    if m2:
+        bk = _cn_to_int(m2.group(1))
+    if lv is not None or bk is not None:
+        return lv, bk
+
+    # 只说了"牛津树 5"这种 → 当级别
+    m = re.search(r"牛津树\s*([0-9一二三四五六七八九]{1,2})", s2)
+    if m:
+        return _cn_to_int(m.group(1)), None
+    return (None, None)
+
+
 def _find_best_match(potential_song, music_files):
     """查找最匹配的音频文件。
 
@@ -224,6 +258,23 @@ def _find_best_match(potential_song, music_files):
     query = (potential_song or "").strip().lower()
     if not query:
         return None
+
+    # ---- 牛津树（Oxford Reading Tree）----
+    od = _parse_oxford(query)
+    if od is not None:
+        lv, bk = od
+        if lv is None and bk is None:
+            return None      # 只说了"牛津树"，没给级别册号 → 不瞎猜
+        cands = [f for f in music_files if "oxfordtree" in f.lower()]
+        if lv is not None:
+            cands = [f for f in cands if re.search(rf"[/\\]l{lv}[/\\]", f.lower())]
+        if bk is not None:
+            cands = [f for f in cands
+                     if re.match(rf"{lv}-0*{bk}\s", os.path.basename(f).lower())]
+        if cands:
+            return sorted(cands)[0]
+        if lv is not None and bk is not None:
+            return None      # 明确指定了级别+册号但没找到 → 不要瞎配
 
     # ---- POWER UP 编号优先（"P1-03" 这种直接命中文件序号） ----
     m_code = re.search(r"\bp\s*0?([1-6])\s*[-_ ]\s*0*(\d{1,3})\b", query)
@@ -425,6 +476,12 @@ async def play_local_music(conn: "ConnectionHandler", specific_file=None):
                 content_file=music_path,
             )
         )
+        try:
+            from plugins_func.functions.playback_guard import begin as _pg_begin
+            _pg_begin(conn, [music_path], selected_music, times=1)
+        except Exception as _e:
+            conn.logger.bind(tag=TAG).warning(f"播放锁登记失败: {_e}")
+
         if conn.intent_type == "intent_llm":
             conn.tts.tts_text_queue.put(
                 TTSMessageDTO(
